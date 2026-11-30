@@ -207,7 +207,7 @@ export default function App() {
     <div className="app">
       <header className="hud">
         <div className="brand">
-          <span className="brand-glyph">◎</span>
+          <span className="brand-glyph">◈</span>
           <div>
             <b>جهان‌گشا</b>
             <small>

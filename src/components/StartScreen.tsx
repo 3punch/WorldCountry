@@ -45,12 +45,15 @@ export default function StartScreen({ saved, onStart, onContinue }: Props) {
       <div className="start-grid">
         <section className="hero">
           <div className="brand-mark">
-            <span className="brand-glyph">◎</span>
+            <span className="brand-glyph">◈</span>
             <span>WorldCountry</span>
           </div>
           <h1>
             جهان‌<span>گشا</span>
           </h1>
+          <div className="hero-rule" aria-hidden>
+            <i />
+          </div>
           <p className="tagline">
             یک بازی استراتژی نوبتی روی نقشه‌ی واقعی جهان. کشورت را انتخاب کن، با اقتصاد و ارتش واقعی‌اش
             بساز، و قاره‌ها را یکی‌یکی به قلمروت اضافه کن.
