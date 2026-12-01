@@ -2210,6 +2210,86 @@ button:disabled {
   }
 }
 
+/* ---------- mobile: same look, lighter compositing ---------- */
+@media (max-width: 860px) {
+  /* full-viewport grain + overlay blend layers are the costliest composites on phones */
+  body::after,
+  .map-grain,
+  .land-grain {
+    display: none;
+  }
+
+  /* atmosphere: one static soft bloom instead of three blurred drifting orbs */
+  .map-atmos {
+    opacity: 0.5;
+  }
+
+  .map-atmos i {
+    filter: none;
+    animation: none;
+  }
+
+  .map-atmos i:nth-child(2),
+  .map-atmos i:nth-child(3) {
+    display: none;
+  }
+
+  /* glass panels sit over the animated map: re-blurring their backdrop every frame is what stutters */
+  .hud,
+  .side,
+  .map-tip,
+  .map-legend,
+  .map-controls button,
+  .modal-backdrop,
+  .picker {
+    backdrop-filter: none;
+  }
+
+  .hud {
+    background: linear-gradient(180deg, rgba(11, 18, 27, 0.98), rgba(6, 11, 17, 0.94));
+  }
+
+  .side {
+    background: linear-gradient(180deg, rgba(8, 13, 21, 0.97), rgba(4, 8, 13, 0.99));
+  }
+
+  /* one drop-shadow filter per owned territory does not scale; a stroke reads the same at phone size */
+  .land.is-mine:not(.is-selected):not(.is-source):not(.is-reachable) {
+    filter: none;
+    stroke: rgba(94, 231, 255, 0.5);
+    stroke-width: 0.8;
+  }
+
+  .land.is-reachable,
+  .campaign-arc {
+    filter: none;
+  }
+
+  .island-markers .marker-halo {
+    filter: none;
+    opacity: 0.14;
+  }
+
+  /* pulsing capital aura: keep the soft halo, drop the infinite re-blur */
+  .capital-aura {
+    filter: blur(1.5px);
+  }
+
+  .capital.is-mine .capital-aura {
+    animation: none;
+    opacity: 0.45;
+  }
+
+  /* decorative loops that repaint instead of compositing */
+  .start::before {
+    animation: none;
+  }
+
+  .progress-track span::after {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
