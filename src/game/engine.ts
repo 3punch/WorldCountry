@@ -460,6 +460,14 @@ function aiTurn(state: GameState, factionId: FactionId) {
     state.territories[spot.id].troops += buy;
     spent += buy * RECRUIT_COST;
   }
+  // Fortify the most exposed border when there is spare treasury.
+  if (faction.treasury - spent >= FORTIFY_COST * 2) {
+    const spot = frontier.find((s) => s.threat > 0 && state.territories[s.id].fort < MAX_FORT);
+    if (spot) {
+      state.territories[spot.id].fort += 1;
+      spent += FORTIFY_COST;
+    }
+  }
   faction.treasury -= spent;
 
   while (attacks < maxAttacks) {
@@ -474,7 +482,11 @@ function aiTurn(state: GameState, factionId: FactionId) {
         const commit = Math.min(source.troops - HOME_GARRISON, Math.ceil(defense * 2));
         if (commit < 3) continue;
         const ratio = commit / Math.max(1, defense);
-        if (ratio > 1.45) candidates.push({ from: fromId, to: toId, ratio });
+        if (ratio > 1.45) {
+          // The AI prefers to hit the player, who is its main rival.
+          const bonus = target.owner === state.playerId ? 1.15 : 1;
+          candidates.push({ from: fromId, to: toId, ratio: ratio * bonus });
+        }
       }
     }
     if (!candidates.length) break;

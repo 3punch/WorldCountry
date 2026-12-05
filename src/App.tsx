@@ -4,6 +4,7 @@ import CountryPanel from './components/CountryPanel';
 import AttackModal from './components/AttackModal';
 import StartScreen from './components/StartScreen';
 import EndOverlay from './components/EndOverlay';
+import TurnReport from './components/TurnReport';
 import { COUNTRY, fa } from './data';
 import {
   DIFFICULTY,
@@ -21,6 +22,7 @@ import {
   worldGdpShare,
   type Difficulty,
   type GameState,
+  type LogEntry,
 } from './game/engine';
 import { setSoundEnabled, sfx, soundEnabled } from './audio';
 
@@ -36,6 +38,12 @@ export default function App() {
   const [flash, setFlash] = useState<{ id: string; key: number } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [sound, setSound] = useState(() => soundEnabled());
+  const [report, setReport] = useState<{
+    turn: number;
+    before: number;
+    after: number;
+    entries: LogEntry[];
+  } | null>(null);
 
   useEffect(() => {
     if (!toast) return;
@@ -162,12 +170,19 @@ export default function App() {
   const doEndTurn = () => {
     if (!game) return;
     const next = endTurn(game);
+    const before = ownedBy(game, game.playerId).length;
+    const after = ownedBy(next, next.playerId).length;
+    const newEntries = next.log.filter((entry) => entry.id >= game.logSeq);
     setGame(next);
     setSourceId(null);
     setSelectedId(null);
     setTargetId(null);
     sfx.turn();
-    if (next.status !== 'playing') finishRun(next);
+    if (next.status !== 'playing') {
+      finishRun(next);
+    } else {
+      setReport({ turn: game.turn, before, after, entries: newEntries });
+    }
   };
 
   const goMenu = () => {
@@ -311,6 +326,16 @@ export default function App() {
           toId={targetId}
           onClose={() => setTargetId(null)}
           onConfirm={doAttack}
+        />
+      )}
+
+      {report && game.status === 'playing' && (
+        <TurnReport
+          turn={report.turn}
+          before={report.before}
+          after={report.after}
+          entries={report.entries}
+          onClose={() => setReport(null)}
         />
       )}
 
