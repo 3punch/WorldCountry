@@ -3,6 +3,7 @@ import {
   FORTIFY_COST,
   MAX_FORT,
   RECRUIT_COST,
+  canTransfer,
   defenseOf,
   terrainMultiplier,
   type GameState,
@@ -15,6 +16,7 @@ interface Props {
   onSelectSource: (id: string | null) => void;
   onRecruit: (count: number) => void;
   onFortify: () => void;
+  onTransfer: (fromId: string, toId: string) => void;
 }
 
 export default function CountryPanel({
@@ -24,6 +26,7 @@ export default function CountryPanel({
   onSelectSource,
   onRecruit,
   onFortify,
+  onTransfer,
 }: Props) {
   const country = selectedId ? COUNTRY[selectedId] : null;
 
@@ -43,6 +46,13 @@ export default function CountryPanel({
             <b>استحکام</b> دفاع سرزمین را بالا می‌برد.
           </li>
           <li>هر نوبت چند <b>فرمان</b> برای حمله داری؛ با احتیاط خرجشان کن.</li>
+          <li>
+            رنگ هدف‌ها شانس پیروزی را نشان می‌دهد: <b className="good-text">سبز</b> مطمئن،{' '}
+            <b className="gold">طلایی</b> متوسط، <b className="warn">قرمز</b> پرخطر.
+          </li>
+          <li>
+            فتح <b>پایتخت رقیب</b> نصف خزانه‌اش را به تو می‌دهد و ارتشش را متزلزل می‌کند.
+          </li>
         </ul>
       </section>
     );
@@ -147,6 +157,20 @@ export default function CountryPanel({
             ساخت استحکام
             <small>{fa(FORTIFY_COST)} اعتبار</small>
           </button>
+          {sourceId && sourceId !== selectedId && (
+            <button
+              type="button"
+              className="btn btn-outline wide"
+              disabled={!canTransfer(state, sourceId, selectedId).ok}
+              title={canTransfer(state, sourceId, selectedId).reason}
+              onClick={() => onTransfer(sourceId, selectedId)}
+            >
+              انتقال نیرو از {COUNTRY[sourceId].name}
+              <small>
+                {fa(state.moves)}/{fa(state.maxMoves)} جابجایی
+              </small>
+            </button>
+          )}
           <button
             type="button"
             className={sourceId === selectedId ? 'btn btn-primary wide' : 'btn btn-outline wide'}

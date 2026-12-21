@@ -5,11 +5,19 @@ import AttackModal from './components/AttackModal';
 import StartScreen from './components/StartScreen';
 import EndOverlay from './components/EndOverlay';
 import TurnReport from './components/TurnReport';
+import TransferModal from './components/TransferModal';
+import BattleBanner from './components/BattleBanner';
+import type { Tone } from './components/WorldMap';
 import { COUNTRY, fa } from './data';
 import {
   DIFFICULTY,
+  HOME_GARRISON,
   attack,
+  attackOdds,
+  bestSource,
   canAttack,
+  transfer,
+  type AttackReport,
   clearSave,
   createGame,
   endTurn,
@@ -37,6 +45,8 @@ export default function App() {
   const [targetId, setTargetId] = useState<string | null>(null);
   const [flash, setFlash] = useState<{ id: string; key: number } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ report: AttackReport; key: number } | null>(null);
+  const [transferPair, setTransferPair] = useState<{ from: string; to: string } | null>(null);
   const [sound, setSound] = useState(() => soundEnabled());
   const [report, setReport] = useState<{
     turn: number;
@@ -57,22 +67,34 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTargetId(null);
+      if (e.key === 'Escape') {
+        setTargetId(null);
+        setTransferPair(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   const reachable = useMemo(() => {
-    const set = new Set<string>();
-    if (!game || !sourceId) return set;
+    const map = new Map<string, Tone>();
+    if (!game || !sourceId) return map;
+    const commit = game.territories[sourceId].troops - HOME_GARRISON;
     for (const id of Object.keys(game.territories)) {
       if (id === sourceId) continue;
       if (game.territories[id].owner === game.playerId) continue;
-      if (canAttack(game, sourceId, id).ok) set.add(id);
+      if (!canAttack(game, sourceId, id).ok) continue;
+      const { chance } = attackOdds(game, sourceId, id, commit);
+      map.set(id, chance >= 0.7 ? 'good' : chance >= 0.45 ? 'mid' : 'bad');
     }
-    return set;
+    return map;
   }, [game, sourceId]);
+
+  useEffect(() => {
+    if (!banner) return;
+    const timer = setTimeout(() => setBanner(null), 2800);
+    return () => clearTimeout(timer);
+  }, [banner]);
 
   const startGame = (countryId: string, difficulty: Difficulty) => {
     const next = createGame(countryId, difficulty);
@@ -108,12 +130,34 @@ export default function App() {
       sfx.click();
       return;
     }
+    // No usable source selected: pick the strongest bordering territory automatically.
+    const auto = bestSource(game, id);
+    if (auto && (!sourceId || selectedId === id)) {
+      setSourceId(auto);
+      setSelectedId(id);
+      setTargetId(id);
+      sfx.click();
+      return;
+    }
     if (sourceId && !reachable.has(id)) {
       const check = canAttack(game, sourceId, id);
-      if (check.reason) setToast(check.reason);
+      if (check.reason) setToast(auto ? `${check.reason} — دوباره بزن تا از ${COUNTRY[auto].name} حمله شود` : check.reason);
     }
     setSelectedId(id);
     sfx.click();
+  };
+
+  const doTransfer = (count: number) => {
+    if (!game || !transferPair) return;
+    const result = transfer(game, transferPair.from, transferPair.to, count);
+    if ('error' in result) {
+      setToast(result.error);
+      return;
+    }
+    setGame(result.state);
+    setSourceId(transferPair.to);
+    setTransferPair(null);
+    sfx.select();
   };
 
   const doRecruit = (count: number) => {
@@ -147,15 +191,17 @@ export default function App() {
     }
     setGame(result.state);
     setTargetId(null);
+    setBanner({ report: result.report, key: Date.now() });
     if (result.report.captured) {
       sfx.capture();
       setFlash({ id: targetId, key: Date.now() });
       setSelectedId(targetId);
-      setSourceId(null);
-      setToast(`${result.report.targetName} فتح شد`);
+      // Keep momentum: the freshly captured land becomes the next staging point if it can still fight.
+      setSourceId(result.report.survivors > HOME_GARRISON ? targetId : null);
+      navigator.vibrate?.(40);
     } else {
       sfx.fail();
-      setToast('حمله شکست خورد');
+      navigator.vibrate?.([30, 60, 30]);
     }
     if (result.state.status !== 'playing') finishRun(result.state);
   };
@@ -250,6 +296,12 @@ export default function App() {
             </span>
           </div>
           <div className="chip">
+            <span>جابجایی</span>
+            <b>
+              {fa(game.moves)}/{fa(game.maxMoves)}
+            </b>
+          </div>
+          <div className="chip chip-extra">
             <span>سهم اقتصاد</span>
             <b>{fa(share)}٪</b>
           </div>
@@ -300,6 +352,7 @@ export default function App() {
             onSelectSource={(id) => setSourceId(id)}
             onRecruit={doRecruit}
             onFortify={doFortify}
+            onTransfer={(from, to) => setTransferPair({ from, to })}
           />
 
           <section className="card feed-card">
@@ -328,6 +381,18 @@ export default function App() {
           onConfirm={doAttack}
         />
       )}
+
+      {transferPair && (
+        <TransferModal
+          state={game}
+          fromId={transferPair.from}
+          toId={transferPair.to}
+          onClose={() => setTransferPair(null)}
+          onConfirm={doTransfer}
+        />
+      )}
+
+      {banner && <BattleBanner key={banner.key} report={banner.report} />}
 
       {report && game.status === 'playing' && (
         <TurnReport
