@@ -6,6 +6,7 @@ import {
   attackOdds,
   defenseOf,
   reachBetween,
+  suggestedCommit,
   terrainMultiplier,
   type GameState,
 } from '../game/engine';
@@ -24,7 +25,13 @@ export default function AttackModal({ state, fromId, toId, onClose, onConfirm }:
   const source = state.territories[fromId];
   const target = state.territories[toId];
   const maxCommit = Math.max(1, source.troops - HOME_GARRISON);
-  const [commit, setCommit] = useState(maxCommit);
+  const suggested = useMemo(() => suggestedCommit(state, fromId, toId), [state, fromId, toId]);
+  const [commit, setCommit] = useState(suggested);
+  const presets = [
+    { label: 'نصف', value: Math.max(1, Math.round(maxCommit / 2)) },
+    { label: 'پیشنهادی', value: suggested },
+    { label: 'همه', value: maxCommit },
+  ];
 
   const via = reachBetween(fromId, toId) ?? 'land';
   const cost = via === 'sea' ? NAVAL_COST : 0;
@@ -94,6 +101,19 @@ export default function AttackModal({ state, fromId, toId, onClose, onConfirm }:
             onChange={(e) => setCommit(Number(e.target.value))}
             className="slider"
           />
+          <div className="presets" role="group" aria-label="مقدار آماده">
+            {presets.map((p) => (
+              <button
+                key={p.label}
+                type="button"
+                className={commit === p.value ? 'preset is-on' : 'preset'}
+                onClick={() => setCommit(p.value)}
+              >
+                {p.label}
+                <b>{fa(p.value)}</b>
+              </button>
+            ))}
+          </div>
 
           <div className={`odds odds-${tone}`}>
             <div className="odds-bar">

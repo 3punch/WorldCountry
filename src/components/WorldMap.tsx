@@ -1,7 +1,10 @@
 import {
+  memo,
+  useCallback,
   useMemo,
   useRef,
   useState,
+  type MouseEvent as RMouseEvent,
   type PointerEvent as RPointerEvent,
   type WheelEvent as RWheelEvent,
 } from 'react';
@@ -15,6 +18,10 @@ const W = 1000;
 const H = 520;
 const MIN_K = 1;
 const MAX_K = 10;
+/** Finger jitter allowance before a tap becomes a drag (client px). */
+const TAP_SLOP = 8;
+
+export type Tone = 'good' | 'mid' | 'bad' | 'ally';
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
@@ -35,25 +42,51 @@ function arc(a: { x: number; y: number }, b: { x: number; y: number }) {
   return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
 }
 
+type View = { k: number; x: number; y: number };
+
+function clampView(v: View): View {
+  const k = clamp(v.k, MIN_K, MAX_K);
+  return { k, x: clamp(v.x, W * (1 - k), 0), y: clamp(v.y, H * (1 - k), 0) };
+}
+
 interface Props {
   state: GameState;
   selectedId: string | null;
   sourceId: string | null;
-  reachable: Set<string>;
+  reachable: Map<string, Tone>;
   flash: { id: string; key: number } | null;
   onPick: (id: string) => void;
 }
 
 type GeoFeature = { id?: string | number; type: string; geometry: unknown; properties: unknown };
 
+/** Only re-renders when its own fill or state class changes — panning never touches it. */
+const LandPath = memo(function LandPath({ id, d, fill, cls }: { id: string; d: string; fill: string; cls: string }) {
+  return <path d={d} className={cls} fill={fill} data-id={id} />;
+});
+
+function idFromEvent(e: { target: EventTarget }): string | null {
+  const el = e.target as Element | null;
+  return el?.getAttribute?.('data-id') ?? null;
+}
+
 export default function WorldMap({ state, selectedId, sourceId, reachable, flash, onPick }: Props) {
-  const wrapRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const dragRef = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
+  const stageRef = useRef<SVGGElement | null>(null);
+  const viewRef = useRef<View>({ k: 1, x: 0, y: 0 });
+  const frameRef = useRef(0);
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const gestureRef = useRef<{
+    view: View;
+    origin: { x: number; y: number };
+    dist: number;
+    mid: { x: number; y: number };
+  } | null>(null);
+  const downRef = useRef<{ x: number; y: number } | null>(null);
   const movedRef = useRef(false);
 
-  const [view, setView] = useState({ k: 1, x: 0, y: 0 });
-  const [hover, setHover] = useState<{ id: string } | null>(null);
+  const [zoomed, setZoomed] = useState(false);
+  const [hover, setHover] = useState<string | null>(null);
 
   const geo = useMemo(() => {
     const topo = topology as { objects: { countries: unknown } };
@@ -120,6 +153,9 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
           ))}
         </g>
       ),
+      neutral: geo.shapes
+        .filter((s) => !s.id)
+        .map((s) => <path key={s.ccn3} d={s.d} className="land-neutral" />),
     };
   }, [geo]);
 
@@ -137,69 +173,154 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
     return shape ? { x: shape.cx, y: shape.cy } : null;
   };
 
+  /** Writes the transform straight to the DOM, at most once per frame. */
+  const applyView = useCallback((next: View) => {
+    const v = clampView(next);
+    viewRef.current = v;
+    if (!frameRef.current) {
+      frameRef.current = requestAnimationFrame(() => {
+        frameRef.current = 0;
+        const cur = viewRef.current;
+        stageRef.current?.setAttribute('transform', `translate(${cur.x} ${cur.y}) scale(${cur.k})`);
+      });
+    }
+    setZoomed(v.k > 1.02);
+  }, []);
+
+  /** Client coordinates → viewBox coordinates, honouring preserveAspectRatio="meet". */
+  const toSvg = (clientX: number, clientY: number) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0, s: 1 };
+    const s = Math.min(rect.width / W, rect.height / H) || 1;
+    const ox = (rect.width - W * s) / 2;
+    const oy = (rect.height - H * s) / 2;
+    return { x: (clientX - rect.left - ox) / s, y: (clientY - rect.top - oy) / s, s };
+  };
+
   const zoomAt = (factor: number, cx: number, cy: number) => {
-    setView((v) => {
-      const k = clamp(v.k * factor, MIN_K, MAX_K);
-      if (k === v.k) return v;
-      const scale = k / v.k;
-      return { k, x: cx - (cx - v.x) * scale, y: cy - (cy - v.y) * scale };
-    });
+    const v = viewRef.current;
+    const k = clamp(v.k * factor, MIN_K, MAX_K);
+    if (k === v.k) return;
+    const scale = k / v.k;
+    applyView({ k, x: cx - (cx - v.x) * scale, y: cy - (cy - v.y) * scale });
   };
 
   const onWheel = (e: RWheelEvent<SVGSVGElement>) => {
-    const rect = svgRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const cx = ((e.clientX - rect.left) / rect.width) * W;
-    const cy = ((e.clientY - rect.top) / rect.height) * H;
-    zoomAt(e.deltaY > 0 ? 0.86 : 1.16, cx, cy);
+    const p = toSvg(e.clientX, e.clientY);
+    zoomAt(e.deltaY > 0 ? 0.86 : 1.16, p.x, p.y);
+  };
+
+  const beginGesture = () => {
+    const pts = [...pointersRef.current.values()];
+    const view = { ...viewRef.current };
+    if (pts.length >= 2) {
+      const [a, b] = pts;
+      const mid = toSvg((a.x + b.x) / 2, (a.y + b.y) / 2);
+      gestureRef.current = { view, origin: mid, dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid };
+    } else if (pts.length === 1) {
+      gestureRef.current = { view, origin: pts[0], dist: 0, mid: { x: 0, y: 0 } };
+    } else {
+      gestureRef.current = null;
+    }
+  };
+
+  const setGesturing = (on: boolean) => {
+    svgRef.current?.classList.toggle('is-gesturing', on);
   };
 
   const onPointerDown = (e: RPointerEvent<SVGSVGElement>) => {
-    movedRef.current = false;
-    if (view.k <= 1.02) return;
-    dragRef.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointersRef.current.size === 1) {
+      movedRef.current = false;
+      downRef.current = { x: e.clientX, y: e.clientY };
+    } else {
+      movedRef.current = true;
+    }
+    beginGesture();
   };
 
   const onPointerMove = (e: RPointerEvent<SVGSVGElement>) => {
-    const drag = dragRef.current;
-    const rectSvg = svgRef.current?.getBoundingClientRect();
-    if (!drag || !rectSvg) return;
-    const dx = ((e.clientX - drag.x) / rectSvg.width) * W;
-    const dy = ((e.clientY - drag.y) / rectSvg.height) * H;
-    if (Math.abs(dx) + Math.abs(dy) > 3) movedRef.current = true;
-    setView((v) => ({ ...v, x: drag.vx + dx, y: drag.vy + dy }));
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const g = gestureRef.current;
+    if (!g) return;
+    const pts = [...pointersRef.current.values()];
+
+    if (pts.length >= 2) {
+      const [a, b] = pts;
+      const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mid = toSvg((a.x + b.x) / 2, (a.y + b.y) / 2);
+      const k = clamp(g.view.k * (dist / g.dist), MIN_K, MAX_K);
+      const px = (g.mid.x - g.view.x) / g.view.k;
+      const py = (g.mid.y - g.view.y) / g.view.k;
+      setGesturing(true);
+      applyView({ k, x: mid.x - px * k, y: mid.y - py * k });
+      return;
+    }
+
+    const down = downRef.current;
+    if (down && !movedRef.current && Math.hypot(e.clientX - down.x, e.clientY - down.y) > TAP_SLOP) {
+      movedRef.current = true;
+    }
+    if (!movedRef.current || g.view.k <= 1.02) return;
+    const { s } = toSvg(0, 0);
+    setGesturing(true);
+    applyView({
+      k: g.view.k,
+      x: g.view.x + (e.clientX - g.origin.x) / s,
+      y: g.view.y + (e.clientY - g.origin.y) / s,
+    });
   };
 
-  const endDrag = () => {
-    dragRef.current = null;
+  const onPointerEnd = (e: RPointerEvent<SVGSVGElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size === 0) setGesturing(false);
+    beginGesture();
   };
 
-  const pick = (id: string) => {
+  const onClick = (e: RMouseEvent<SVGGElement>) => {
     if (movedRef.current) return;
-    onPick(id);
+    const id = idFromEvent(e);
+    if (id) onPick(id);
   };
 
-  const hovered = hover ? COUNTRY[hover.id] : null;
-  const hoveredTerritory = hover ? state.territories[hover.id] : null;
+  const onPointerOver = (e: RPointerEvent<SVGGElement>) => {
+    if (e.pointerType !== 'mouse') return;
+    setHover(idFromEvent(e));
+  };
+
+  const hovered = hover ? COUNTRY[hover] : null;
+  const hoveredTerritory = hover ? state.territories[hover] : null;
   const hoveredOwner = hoveredTerritory?.owner ? state.factions[hoveredTerritory.owner] : null;
   const flashPoint = flash ? geo.points[flash.id] : null;
 
   const sourcePoint = sourceId ? geo.points[sourceId] : null;
   const arcs = sourcePoint
-    ? [...reachable]
-        .map((id) => {
+    ? [...reachable.entries()]
+        .map(([id, tone]) => {
           const target = centerOf(id);
-          return target ? { id, d: arc(sourcePoint, target) } : null;
+          return target ? { id, tone, d: arc(sourcePoint, target) } : null;
         })
-        .filter((v): v is { id: string; d: string } => v !== null)
+        .filter((v): v is { id: string; tone: Tone; d: string } => v !== null)
     : [];
 
   const capitals = Object.values(state.factions)
     .filter((f) => f.alive && geo.points[f.capital])
     .map((f) => ({ ...f, ...geo.points[f.capital] }));
 
+  const classFor = (id: string) => {
+    const tone = reachable.get(id);
+    let cls = 'land';
+    if (state.territories[id]?.owner === state.playerId) cls += ' is-mine';
+    if (selectedId === id) cls += ' is-selected';
+    if (sourceId === id) cls += ' is-source';
+    if (hover === id) cls += ' is-hovered';
+    if (tone) cls += ` is-reachable odds-${tone}`;
+    return cls;
+  };
+
   return (
-    <div className="map" ref={wrapRef} onPointerLeave={() => setHover(null)}>
+    <div className="map" onPointerLeave={() => setHover(null)}>
       <div className="map-atmos" aria-hidden>
         <i />
         <i />
@@ -213,8 +334,9 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
         onWheel={onWheel}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={endDrag}
-        className={view.k > 1.02 ? 'map-svg panning' : 'map-svg'}
+        onPointerUp={onPointerEnd}
+        onPointerCancel={onPointerEnd}
+        className={zoomed ? 'map-svg panning' : 'map-svg'}
       >
         <defs>
           <radialGradient id="sea" cx="42%" cy="34%" r="86%">
@@ -245,50 +367,21 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
           <filter id="coastBlur" x="-15%" y="-15%" width="130%" height="130%">
             <feGaussianBlur stdDeviation="3" />
           </filter>
-
-          <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="1.6" result="b" />
-            <feMerge>
-              <feMergeNode in="b" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
         </defs>
 
         <rect width={W} height={H} fill="url(#sea)" />
 
-        <g transform={`translate(${view.x} ${view.y}) scale(${view.k})`}>
+        <g ref={stageRef} transform="translate(0 0) scale(1)">
           <path d={geo.graticule} className="graticule" />
 
           {decor.halo}
           {decor.relief}
 
-          <g className="land-base">
-            {geo.shapes.map((s) => {
-              if (!s.id) return <path key={s.ccn3} d={s.d} className="land-neutral" />;
-              const id = s.id;
-              const territory = state.territories[id];
-              const cls = [
-                'land',
-                territory?.owner === state.playerId ? 'is-mine' : '',
-                selectedId === id ? 'is-selected' : '',
-                sourceId === id ? 'is-source' : '',
-                hover?.id === id ? 'is-hovered' : '',
-                reachable.has(id) ? 'is-reachable' : '',
-              ]
-                .filter(Boolean)
-                .join(' ');
-              return (
-                <path
-                  key={s.ccn3}
-                  d={s.d}
-                  className={cls}
-                  fill={fillFor(id)}
-                  onClick={() => pick(id)}
-                  onPointerEnter={() => setHover({ id })}
-                />
-              );
-            })}
+          <g className="land-base" onClick={onClick} onPointerOver={onPointerOver}>
+            {decor.neutral}
+            {geo.shapes.map((s) =>
+              s.id ? <LandPath key={s.ccn3} id={s.id} d={s.d} fill={fillFor(s.id)} cls={classFor(s.id)} /> : null,
+            )}
           </g>
 
           {decor.grain}
@@ -296,32 +389,37 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
           {arcs.length > 0 && (
             <g className="campaign-arcs" pointerEvents="none" aria-hidden>
               {arcs.map((a) => (
-                <path key={a.id} d={a.d} className="campaign-arc" />
+                <path key={a.id} d={a.d} className={`campaign-arc arc-${a.tone}`} />
               ))}
             </g>
           )}
 
-          <g className="island-markers">
-            {geo.markers.map((m) => (
-              <g key={m.id}>
-                <circle cx={m.x} cy={m.y} r={7} className="marker-halo" fill={fillFor(m.id)} />
-                <circle
-                  cx={m.x}
-                  cy={m.y}
-                  r={selectedId === m.id || sourceId === m.id ? 4.6 : 3}
-                  className={[
-                    'marker',
-                    reachable.has(m.id) ? 'is-reachable' : '',
-                    selectedId === m.id ? 'is-selected' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                  fill={fillFor(m.id)}
-                  onClick={() => pick(m.id)}
-                  onPointerEnter={() => setHover({ id: m.id })}
-                />
-              </g>
-            ))}
+          <g className="island-markers" onClick={onClick} onPointerOver={onPointerOver}>
+            {geo.markers.map((m) => {
+              const tone = reachable.get(m.id);
+              const active = selectedId === m.id || sourceId === m.id;
+              return (
+                <g key={m.id}>
+                  <circle cx={m.x} cy={m.y} r={7} className="marker-halo" fill={fillFor(m.id)} />
+                  {/* invisible, generous hit area so tiny islands are tappable on a phone */}
+                  <circle cx={m.x} cy={m.y} r={9} className="marker-hit" data-id={m.id} />
+                  <circle
+                    cx={m.x}
+                    cy={m.y}
+                    r={active ? 4.6 : 3}
+                    className={[
+                      'marker',
+                      tone ? `is-reachable odds-${tone}` : '',
+                      selectedId === m.id ? 'is-selected' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                    fill={fillFor(m.id)}
+                    data-id={m.id}
+                  />
+                </g>
+              );
+            })}
           </g>
 
           <g className="capitals" pointerEvents="none" aria-hidden>
@@ -365,15 +463,17 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
       <div className="map-grain" aria-hidden />
 
       <div className="map-controls">
-        <button type="button" onClick={() => zoomAt(1.3, W / 2, H / 2)} aria-label="بزرگ‌نمایی">
+        <button type="button" onClick={() => zoomAt(1.4, W / 2, H / 2)} aria-label="بزرگ‌نمایی">
           +
         </button>
-        <button type="button" onClick={() => zoomAt(0.77, W / 2, H / 2)} aria-label="کوچک‌نمایی">
+        <button type="button" onClick={() => zoomAt(0.72, W / 2, H / 2)} aria-label="کوچک‌نمایی">
           −
         </button>
-        <button type="button" onClick={() => setView({ k: 1, x: 0, y: 0 })} aria-label="نمای کامل">
-          ⤢
-        </button>
+        {zoomed && (
+          <button type="button" onClick={() => applyView({ k: 1, x: 0, y: 0 })} aria-label="نمای کامل">
+            ⤢
+          </button>
+        )}
       </div>
 
       <div className="map-legend">
@@ -385,9 +485,9 @@ export default function WorldMap({ state, selectedId, sourceId, reachable, flash
         <span className="legend-sep" />
         <span className="legend-dot legend-neutral" />
         مستقل
-        <span className="legend-sep" />
-        <span className="legend-dot legend-capital">★</span>
-        پایتخت
+        <span className="legend-sep legend-extra" />
+        <span className="legend-dot legend-capital legend-extra">★</span>
+        <span className="legend-extra">پایتخت</span>
       </div>
 
       {hovered && hoveredTerritory && (

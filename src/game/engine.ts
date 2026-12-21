@@ -32,6 +32,9 @@ export interface GameState {
   turn: number;
   ap: number;
   maxAp: number;
+  /** Free troop redeployments between own territories, refilled every turn. */
+  moves: number;
+  maxMoves: number;
   target: number;
   difficulty: Difficulty;
   playerId: FactionId;
@@ -73,7 +76,15 @@ export interface AttackReport {
   via: 'land' | 'sea';
   targetOwner: FactionId | null;
   targetName: string;
+  /** Treasury looted on a successful capture. */
+  plunder: number;
+  /** Name of the rival empire whose capital was just taken. */
+  capitalOf: string | null;
 }
+
+export const MAX_MOVES = 2;
+/** Looting multiplier on the captured country's per-turn income. */
+export const PLUNDER_RATE = 1.5;
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
@@ -162,6 +173,8 @@ export function createGame(playerId: string, difficulty: Difficulty): GameState 
     turn: 1,
     ap: conf.ap,
     maxAp: conf.ap,
+    moves: MAX_MOVES,
+    maxMoves: MAX_MOVES,
     target: conf.target,
     difficulty,
     playerId: 'player',
@@ -283,7 +296,64 @@ function resolveBattle(
     via,
     targetOwner,
     targetName: COUNTRY[toId].name,
+    plunder: 0,
+    capitalOf: null,
   };
+}
+
+/** Smallest force with a comfortable (~80%) win chance, or everything available. */
+export function suggestedCommit(state: GameState, fromId: string, toId: string): number {
+  const max = Math.max(1, state.territories[fromId].troops - HOME_GARRISON);
+  for (let n = 1; n <= max; n++) {
+    if (attackOdds(state, fromId, toId, n).chance >= 0.8) return n;
+  }
+  return max;
+}
+
+/** The player's territory with the best shot at the target, so a single tap can start an attack. */
+export function bestSource(state: GameState, toId: string): string | null {
+  let best: string | null = null;
+  let bestChance = -1;
+  for (const id of ownedBy(state, state.playerId)) {
+    if (!canAttack(state, id, toId).ok) continue;
+    const commit = state.territories[id].troops - HOME_GARRISON;
+    const { chance } = attackOdds(state, id, toId, commit);
+    if (chance > bestChance) {
+      bestChance = chance;
+      best = id;
+    }
+  }
+  return best;
+}
+
+export function canTransfer(state: GameState, fromId: string, toId: string): AttackCheck {
+  const from = state.territories[fromId];
+  const to = state.territories[toId];
+  if (!from || !to || fromId === toId) return { ok: false, reason: 'سرزمین نامعتبر' };
+  if (from.owner !== state.playerId || to.owner !== state.playerId)
+    return { ok: false, reason: 'جابجایی فقط بین سرزمین‌های خودت ممکن است' };
+  if (state.moves <= 0) return { ok: false, reason: 'جابجایی‌های این نوبت تمام شده' };
+  if (from.troops <= 1) return { ok: false, reason: 'نیرویی برای جابجایی نیست' };
+  const via = reachBetween(fromId, toId);
+  if (!via) return { ok: false, reason: 'این دو سرزمین به هم راه ندارند' };
+  return { ok: true, via };
+}
+
+export function transfer(
+  state: GameState,
+  fromId: string,
+  toId: string,
+  count: number,
+): { state: GameState } | { error: string } {
+  const check = canTransfer(state, fromId, toId);
+  if (!check.ok) return { error: check.reason ?? 'جابجایی ممکن نیست' };
+  const n = Math.min(Math.floor(count), state.territories[fromId].troops - 1);
+  if (n < 1) return { error: 'تعداد نامعتبر' };
+  const next = clone(state);
+  next.territories[fromId].troops -= n;
+  next.territories[toId].troops += n;
+  next.moves -= 1;
+  return { state: next };
 }
 
 export function attack(
@@ -310,19 +380,33 @@ export function attack(
 
   if (report.captured) {
     next.stats.captures += 1;
+    report.plunder = Math.round(COUNTRY[toId].income * PLUNDER_RATE);
     pushLog(
       next,
       'capture',
-      `${report.targetName} فتح شد — از ${fromName} با ${report.survivors} لشکر.`,
+      `${report.targetName} فتح شد — از ${fromName} با ${report.survivors} لشکر. غنیمت: ${report.plunder}`,
     );
     // an annexed empire may fall entirely
     if (report.targetOwner && report.targetOwner !== next.playerId) {
       const rival = next.factions[report.targetOwner];
+      if (rival && rival.capital === toId) {
+        // Taking a capital seizes half the rival treasury and shakes every garrison it still holds.
+        const seized = Math.floor(rival.treasury / 2);
+        rival.treasury -= seized;
+        report.plunder += seized;
+        report.capitalOf = rival.name;
+        for (const id of ownedBy(next, rival.id)) {
+          const t = next.territories[id];
+          t.troops = Math.max(1, Math.round(t.troops * 0.75));
+        }
+        pushLog(next, 'capture', `پایتخت ${rival.name} سقوط کرد! ${seized} اعتبار از خزانه‌اش ضبط شد.`);
+      }
       if (rival && ownedBy(next, rival.id).length === 0) {
         rival.alive = false;
         pushLog(next, 'capture', `امپراتوری ${rival.name} از نقشه پاک شد.`);
       }
     }
+    player.treasury += report.plunder;
   } else {
     pushLog(
       next,
@@ -449,6 +533,7 @@ function aiTurn(state: GameState, factionId: FactionId) {
     .sort((a, b) => b.threat - a.threat || a.exposure - b.exposure);
 
   const maxAttacks = state.difficulty === 'easy' ? 1 : 2;
+  const playerSize = ownedBy(state, state.playerId).length;
   let attacks = 0;
 
   // Recruit first so the attacks below have something to work with.
@@ -483,8 +568,8 @@ function aiTurn(state: GameState, factionId: FactionId) {
         if (commit < 3) continue;
         const ratio = commit / Math.max(1, defense);
         if (ratio > 1.45) {
-          // The AI prefers to hit the player, who is its main rival.
-          const bonus = target.owner === state.playerId ? 1.15 : 1;
+          // The AI prefers to hit the player, and gangs up harder as the player's empire grows.
+          const bonus = target.owner === state.playerId ? 1.15 + Math.min(0.4, playerSize * 0.02) : 1;
           candidates.push({ from: fromId, to: toId, ratio: ratio * bonus });
         }
       }
@@ -546,6 +631,7 @@ export function endTurn(state: GameState): GameState {
 
   next.turn += 1;
   next.ap = next.maxAp;
+  next.moves = next.maxMoves;
   const player = next.factions[next.playerId];
   const income = incomeOf(next, next.playerId);
   player.treasury += income;
@@ -581,6 +667,9 @@ export function loadGame(): GameState | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as GameState;
     if (parsed?.version !== 1 || !parsed.territories) return null;
+    // saves from before troop redeployment existed
+    if (typeof parsed.maxMoves !== 'number') parsed.maxMoves = MAX_MOVES;
+    if (typeof parsed.moves !== 'number') parsed.moves = parsed.maxMoves;
     return parsed;
   } catch {
     return null;
